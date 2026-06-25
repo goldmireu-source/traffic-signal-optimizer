@@ -1,0 +1,94 @@
+{
+  "name": "simple_4way",
+  "description": "기본 4거리 교차로",
+  "intersections": [
+    {
+      "id": "A",
+      "x": 200,
+      "y": 300,
+      "type": "4way"
+    },
+    {
+      "id": "B",
+      "x": 400,
+      "y": 300,
+      "type": "4way"
+    },
+    {
+      "id": "C",
+      "x": 200,
+      "y": 500,
+      "type": "4way"
+    },
+    {
+      "id": "D",
+      "x": 400,
+      "y": 500,
+      "type": "4way"
+    }
+  ],
+  "roads": [
+    {
+      "from": "A",
+      "to": "B",
+      "lanes": 2,
+      "speed_limit": 50,
+      "direction": "E"
+    },
+    {
+      "from": "B",
+      "to": "A",
+      "lanes": 2,
+      "speed_limit": 50,
+      "direction": "W"
+    },
+    {
+      "from": "A",
+      "to": "C",
+      "lanes": 2,
+      "speed_limit": 50,
+      "direction": "S"
+    },
+    {
+      "from": "C",
+      "to": "A",
+      "lanes": 2,
+      "speed_limit": 50,
+      "direction": "N"
+    },
+    {
+      "from": "B",
+      "to": "D",
+      "lanes": 2,
+      "speed_limit": 50,
+      "direction": "S"
+    },
+    {
+      "from": "D",
+      "to": "B",
+      "lanes": 2,
+      "speed_limit": 50,
+      "direction": "N"
+    },
+    {
+      "from": "C",
+      "to": "D",
+      "lanes": 2,
+      "speed_limit": 50,
+      "direction": "E"
+    },
+    {
+      "from": "D",
+      "to": "C",
+      "lanes": 2,
+      "speed_limit": 50,
+      "direction": "W"
+    }
+  ],
+  "traffic_demand": {
+    "base_volume": 300,
+    "peak_multiplier": 2.5,
+    "peak_hours": [480, 540, 1020, 1080]
+  },
+  "simulation_duration": 3600
+}

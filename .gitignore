@@ -1,0 +1,56 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+*.egg
+
+# 가상 환경
+venv/
+.venv/
+env/
+
+# 결과/캐시
+results/*.json
+results/*.csv
+results/*.png
+cache/
+*.db
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# 진단/임시 스크립트 출력
+opt_report.txt
+density_test_out*.txt
+sim_out.txt
+err.txt
+
+# 세션/개발 내부 문서
+SESSION_HANDOFF.md
+PROJECT_HANDOVER.md
+FILE_LIST.md
+IMPLEMENTATION_SUMMARY.md
+PHASE1_COMPLETION.md
+CHANGELOG_*.md
+
+# 진단 스크립트 (개발용)
+diag_*.py
+diagnosis_*.py
+debug_*.py
+find_congestion_params.py
+spawn_strategy_test.py
+density_test.py
+quick_diagnosis.py
+road_audit.py
+
+# OS
+.DS_Store
+Thumbs.db

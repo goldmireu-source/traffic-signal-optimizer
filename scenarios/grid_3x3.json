@@ -1,0 +1,67 @@
+{
+  "name": "grid_3x3",
+  "description": "3x3 격자 도로망",
+  "intersections": [
+    {
+      "id": "I_0_0",
+      "x": 100,
+      "y": 100,
+      "type": "4way"
+    },
+    {
+      "id": "I_0_1",
+      "x": 300,
+      "y": 100,
+      "type": "4way"
+    },
+    {
+      "id": "I_0_2",
+      "x": 500,
+      "y": 100,
+      "type": "4way"
+    },
+    {
+      "id": "I_1_0",
+      "x": 100,
+      "y": 300,
+      "type": "4way"
+    },
+    {
+      "id": "I_1_1",
+      "x": 300,
+      "y": 300,
+      "type": "4way"
+    },
+    {
+      "id": "I_1_2",
+      "x": 500,
+      "y": 300,
+      "type": "4way"
+    },
+    {
+      "id": "I_2_0",
+      "x": 100,
+      "y": 500,
+      "type": "4way"
+    },
+    {
+      "id": "I_2_1",
+      "x": 300,
+      "y": 500,
+      "type": "4way"
+    },
+    {
+      "id": "I_2_2",
+      "x": 500,
+      "y": 500,
+      "type": "4way"
+    }
+  ],
+  "roads": [],
+  "traffic_demand": {
+    "base_volume": 500,
+    "peak_multiplier": 2.5,
+    "peak_hours": [480, 540, 1020, 1080]
+  },
+  "simulation_duration": 3600
+}
