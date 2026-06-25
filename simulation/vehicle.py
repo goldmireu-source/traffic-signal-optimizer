@@ -17,19 +17,16 @@ class Vehicle:
                  speed: float = 0.0, vehicle_type: str = 'car',
                  current_lane=None, destination: str = None,
                  time_created: float = 0.0):
-        """
-        차량 초기화
+        self._init_identity(vehicle_id, x, y, speed, vehicle_type,
+                            current_lane, destination, time_created)
+        self._init_idm_parameters()
+        self._init_routing()
+        self._init_rendering()
+        self._init_bus_state()
 
-        Args:
-            vehicle_id: 차량 고유 ID
-            x: x 좌표 (미터)
-            y: y 좌표 (미터)
-            speed: 초기 속도 (m/s)
-            vehicle_type: 차량 종류 ('car', 'bus', 'truck')
-            current_lane: 현재 차선 객체
-            destination: 목적지 교차로 ID
-            time_created: 생성 시간 (초)
-        """
+    def _init_identity(self, vehicle_id: str, x: float, y: float,
+                       speed: float, vehicle_type: str, current_lane,
+                       destination: str, time_created: float):
         self.vehicle_id = vehicle_id
         self.x = x
         self.y = y
@@ -39,27 +36,17 @@ class Vehicle:
         self.current_lane = current_lane
         self.destination = destination
 
-        # 경로 정보
-        self.path: List[str] = []
-        self.path_index: int = 1  # 현재 목표 교차로 인덱스 (path[path_index])
-
-        # 도로 기반 위치 추적
-        self.current_road = None       # 현재 주행 중인 Road 객체
-        self.road_progress: float = 0.0  # 현재 도로 내 진행도 (0.0 ~ 1.0)
-
-        # 성능 지표
         self.total_distance: float = 0.0
         self.total_time_waiting: float = 0.0
         self.time_created: float = time_created
         self.time_destination_reached: Optional[float] = None
 
-        # 차량 물리 특성
+    def _init_idm_parameters(self):
         self.length = 5.0
         self.width = 2.0
         self.max_speed = 20.0
         self.max_acceleration = 2.0
 
-        # IDM 파라미터
         self.desired_speed: float = config.IDM_DESIRED_SPEED
         self.safe_distance: float = config.IDM_SAFE_DISTANCE
         self.time_headway: float = config.IDM_TIME_HEADWAY
@@ -67,7 +54,6 @@ class Vehicle:
         self.comfortable_decel: float = config.IDM_COMFORTABLE_DECELERATION
         self.acceleration_exponent: int = config.IDM_ACCELERATION_EXP
 
-        # 차량 타입별 특성 적용
         if self.vehicle_type in config.VEHICLE_TYPES:
             vtype = config.VEHICLE_TYPES[self.vehicle_type]
             self.length = vtype['length']
@@ -77,67 +63,66 @@ class Vehicle:
             self.desired_speed = min(config.IDM_DESIRED_SPEED, self.max_speed * 0.85)
 
         # 운전자 개인 특성: ±12% 개인차 (config 기준값에서 분포)
-        _spd_var = random.uniform(0.88, 1.12)
-        self.desired_speed = min(self.desired_speed * _spd_var, self.max_speed * 0.95)
+        spd_var = random.uniform(0.88, 1.12)
+        self.desired_speed = min(self.desired_speed * spd_var, self.max_speed * 0.95)
         self.time_headway = max(0.7, config.IDM_TIME_HEADWAY * random.uniform(0.85, 1.20))
         self.safe_distance = max(1.0, config.IDM_SAFE_DISTANCE * random.uniform(0.85, 1.20))
 
         # 기본 목표속도 (신호 처리 후 복원용)
         self._base_desired_speed: float = self.desired_speed
 
-        # 차선 위치 추적 (렌더링 및 차선변경 애니메이션용)
-        self.lane_index: int = 0           # 현재 차선 인덱스 (0 = 가장 왼쪽/중앙선 근접)
-        self.lateral_progress: float = 0.0 # 차선변경 진행도 (0→1)
-        self.target_lane_index: int = 0    # 목표 차선
-        self.is_lane_changing: bool = False
-        self.turn_signal: str = ''         # '', 'L', 'R'
+    def _init_routing(self):
+        self.path: List[str] = []
+        self.path_index: int = 1  # 현재 목표 교차로 인덱스 (path[path_index])
 
-        # 자율 추월 차선변경 쿨다운 (초) — 너무 잦은 차선변경 방지
-        self._lane_change_cooldown: float = random.uniform(0.0, 8.0)
-        # 차선변경 애니메이션 중 유령차 방지: 구 차선 레퍼런스 (완료 시 제거됨)
-        self._prev_lane = None
-
-        # 시각적 진행 방향 (라디안) — 교차로 회전 시 부드럽게 보간됨
-        self.heading_rad: float = 0.0
-
-        # 우회전 교차로 텔레포트 은닉 — True이면 이번 렌더 프레임 그리지 않음
-        self.render_hidden: bool = False
-
-        # 다음 도로 진입 공간 대기 — True면 inside_box 가속을 억제하고 정지 유지
-        self._waiting_for_space: bool = False
+        self.current_road = None
+        self.road_progress: float = 0.0  # 현재 도로 내 진행도 (0.0 ~ 1.0)
 
         # 교차로 진입 전 사전 확정된 다음 도로 (박스 봉쇄 방지 게이트와 진입 동작 일치용)
         self._committed_next_road = None
+        # 다음 도로 진입 공간 대기 — True면 inside_box 가속을 억제하고 정지 유지
+        self._waiting_for_space: bool = False
 
         # 전역 교착 탈출용: 연속 정지 시작 시각 (속도>0이면 None)
         self._stopped_since = None
         # 교차로 진입 대기 시작 시각 — _waiting_for_space가 처음 True가 된 시각
         # 속도 진동으로 _stopped_since가 리셋돼도 유지; 다음 도로 진입 성공 시에만 None
         self._wait_since = None
-        # 위치 교정 누적 카운터 — 비상 push-back / _resolve_remaining_overlaps / 버스 재통합
-        # 샘플 구간 내 교정 발생 여부 추적용 (M5 측정에서 교정 동작 제외)
+        # 위치 교정 누적 카운터 (M5 측정에서 교정 동작 제외용)
         self._correction_count: int = 0
-        # 버스 정류장 만(bay) 정차 중 — True면 본선 차로를 점유하지 않음(추월 허용)
-        self._in_bus_bay: bool = False
+
         # 최근 방문한 교차로 ID 큐 (A→B→C→A 순환경로 방지용, maxlen=4)
         self._recent_nodes: list = []
 
-        # 확률적 회전 라우팅 (True면 turn_probs 기반 분기, False면 Dijkstra엄수)
+        # 확률적 회전 라우팅 (True면 turn_probs 기반 분기, False면 Dijkstra 엄수)
         self.use_turn_probs: bool = True
-
-        # 다음 교차로에서의 회전 의도 (도로 진입 시 20/20/60 비율로 배정)
-        # 'left' | 'right' | 'straight'
+        # 다음 교차로에서의 회전 의도 ('left' | 'right' | 'straight')
         self.next_turn: str = 'straight'
 
+    def _init_rendering(self):
+        self.lane_index: int = 0
+        self.lateral_progress: float = 0.0  # 차선변경 진행도 (0→1)
+        self.target_lane_index: int = 0
+        self.is_lane_changing: bool = False
+        self.turn_signal: str = ''  # '', 'L', 'R'
+
+        # 자율 추월 차선변경 쿨다운 (초) — 너무 잦은 차선변경 방지
+        self._lane_change_cooldown: float = random.uniform(0.0, 8.0)
+        # 차선변경 애니메이션 중 유령차 방지: 구 차선 레퍼런스 (완료 시 제거됨)
+        self._prev_lane = None
+
+        self.heading_rad: float = 0.0
+        # 우회전 교차로 텔레포트 은닉 — True이면 이번 렌더 프레임 그리지 않음
+        self.render_hidden: bool = False
+
+    def _init_bus_state(self):
         # ── 버스 전용 필드 ────────────────────────────
-        # route: BusRoute 또는 None (일반차량)
         self.route = None
-        # 현재 정차 중인 BusStop (정차 중일 때만 set)
         self.current_stop = None
-        # 남은 정차 시간 (초). >0 이면 정류장 정차 중
         self.dwell_remaining: float = 0.0
-        # 다음 정류장 road_progress (사전 계산해서 넣어 둠)
         self.next_stop_progress: Optional[float] = None
+        # 버스 정류장 만(bay) 정차 중 — True면 본선 차로를 점유하지 않음(추월 허용)
+        self._in_bus_bay: bool = False
 
     def set_path(self, path: List[str]):
         """
@@ -519,61 +504,61 @@ class VehicleGenerator:
                 continue
 
             # 차종 먼저 결정 (비율 기반) → 해당 차종이 들어갈 수 있는 차선 선택
-            _vtype_pool = list(config.VEHICLE_TYPES.keys())
+            vtype_pool = list(config.VEHICLE_TYPES.keys())
             # 자동차 전용도로(motorway) 진입구엔 버스 스폰 금지
             if getattr(first_road, 'is_motorway', False):
-                _vtype_pool = [vt for vt in _vtype_pool if vt != 'bus'] or ['car']
-            spawn_vtype = _weighted_vtype(_vtype_pool)
+                vtype_pool = [vt for vt in vtype_pool if vt != 'bus'] or ['car']
+            spawn_vtype = _weighted_vtype(vtype_pool)
             allowed_lane_types = config.VEHICLE_TYPES[spawn_vtype].get(
                 'allowed_lane_types', ['general', 'mixed'])
 
             # 허용 차선 목록 수집 후 차량 수 적은 순으로 배정 (차선 편중 방지)
-            _cand_lanes = [lane for lane in first_road.lanes
-                           if len(lane.vehicles) < lane.capacity
-                           and lane.lane_type in allowed_lane_types]
-            if not _cand_lanes:
+            cand_lanes = [lane for lane in first_road.lanes
+                          if len(lane.vehicles) < lane.capacity
+                          and lane.lane_type in allowed_lane_types]
+            if not cand_lanes:
                 # 차종에 맞는 차선 없음 → 버스 전용차선 제외하고 일반차 폴백
                 spawn_vtype = 'car'
-                _cand_lanes = [lane for lane in first_road.lanes
-                               if len(lane.vehicles) < lane.capacity
-                               and lane.lane_type != 'bus']
-            if not _cand_lanes:
+                cand_lanes = [lane for lane in first_road.lanes
+                              if len(lane.vehicles) < lane.capacity
+                              and lane.lane_type != 'bus']
+            if not cand_lanes:
                 continue  # 차선이 가득 참
-            target_lane = min(_cand_lanes, key=lambda l: len(l.vehicles))
+            target_lane = min(cand_lanes, key=lambda l: len(l.vehicles))
 
             # 스폰 위치: 교차로 박스 밖 보장 (교차로 위 스폰 방지)
-            _road_len_m = first_road.length / config.WORLD_SCALE
-            _veh_len = config.VEHICLE_TYPES[spawn_vtype]['length']
-            _max_veh_len = max(vt['length'] for vt in config.VEHICLE_TYPES.values())
+            road_len_m = first_road.length / config.WORLD_SCALE
+            veh_len = config.VEHICLE_TYPES[spawn_vtype]['length']
+            max_veh_len = max(vt['length'] for vt in config.VEHICLE_TYPES.values())
             # 해당 교차로에 연결된 최대 차선 수 → 실제 박스 크기 계산
-            _from_int_id = first_road.from_intersection_id
-            _max_int_lanes = max(
+            from_int_id = first_road.from_intersection_id
+            max_int_lanes = max(
                 (len(r.lanes) for r in self.network.roads.values()
-                 if r.from_intersection_id == _from_int_id
-                 or r.to_intersection_id == _from_int_id),
+                 if r.from_intersection_id == from_int_id
+                 or r.to_intersection_id == from_int_id),
                 default=2
             )
-            _raw_box_m = _max_int_lanes * config.LANE_WIDTH / config.WORLD_SCALE
-            _box_edge_m = min(_raw_box_m, _road_len_m * 0.5)
+            raw_box_m = max_int_lanes * config.LANE_WIDTH / config.WORLD_SCALE
+            box_edge_m = min(raw_box_m, road_len_m * 0.5)
             # 차체 전단이 박스 밖에 위치하도록 최소 progress 계산
-            _min_spawn_prog = (_box_edge_m + _veh_len * 0.5) / max(_road_len_m, 1.0)
-            if _min_spawn_prog >= 0.85:
+            min_spawn_prog = (box_edge_m + veh_len * 0.5) / max(road_len_m, 1.0)
+            if min_spawn_prog >= 0.85:
                 continue  # 도로가 너무 짧아 박스 밖 스폰 불가
-            spawn_progress = _min_spawn_prog
+            spawn_progress = min_spawn_prog
             # 간격 기준: 이 차량 길이 + 안전거리
-            _spawn_min_gap = config.IDM_SAFE_DISTANCE + _veh_len
+            spawn_min_gap = config.IDM_SAFE_DISTANCE + veh_len
             if any(
-                abs(ev.road_progress - spawn_progress) * _road_len_m
-                < _spawn_min_gap
+                abs(ev.road_progress - spawn_progress) * road_len_m
+                < spawn_min_gap
                 for ev in target_lane.vehicles
                 if ev.current_road is first_road
             ):
                 continue  # 스폰 지점 인접 차량 있음
 
-            _fi = self.network.intersections.get(first_road.from_intersection_id)
-            _ti = self.network.intersections.get(first_road.to_intersection_id)
-            spawn_x = _fi.x + (_ti.x - _fi.x) * spawn_progress if (_fi and _ti) else self.network.intersections[origin].x
-            spawn_y = _fi.y + (_ti.y - _fi.y) * spawn_progress if (_fi and _ti) else self.network.intersections[origin].y
+            fi = self.network.intersections.get(first_road.from_intersection_id)
+            ti = self.network.intersections.get(first_road.to_intersection_id)
+            spawn_x = fi.x + (ti.x - fi.x) * spawn_progress if (fi and ti) else self.network.intersections[origin].x
+            spawn_y = fi.y + (ti.y - fi.y) * spawn_progress if (fi and ti) else self.network.intersections[origin].y
 
             vehicle = Vehicle(
                 vehicle_id=f"V_{self.vehicle_counter:05d}",
@@ -590,8 +575,8 @@ class VehicleGenerator:
             vehicle.road_progress = spawn_progress
             vehicle.lane_index = first_road.lanes.index(target_lane)
 
-            if _fi and _ti:
-                vehicle.heading_rad = math.atan2(_ti.y - _fi.y, _ti.x - _fi.x)
+            if fi and ti:
+                vehicle.heading_rad = math.atan2(ti.y - fi.y, ti.x - fi.x)
 
             target_lane.add_vehicle(vehicle)
 

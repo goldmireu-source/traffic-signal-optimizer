@@ -30,7 +30,6 @@ import config
 from simulation.road_network import RoadNetwork
 from simulation.simulator import Simulator
 from optimization.fixed_time import create_fixed_time_controller
-from visualization.renderer import create_renderer
 
 
 # ------------------------------------------------------------------
@@ -175,68 +174,6 @@ def run_interactive(scenario: str = 'simple_4way', vehicles: int = 150,
 
     app = create_interactive_app(network, simulator)
     app.run()
-
-
-# ------------------------------------------------------------------
-# 1단계: 대화형 데모 (레거시)
-# ------------------------------------------------------------------
-
-def run_interactive_demo():
-    """대화형 모드 - pygame 실시간 시각화"""
-    print("=" * 55)
-    print("  🚦 교통신호 최적화 분석 시스템")
-    print("=" * 55)
-
-    # 시나리오 선택
-    print("\n시나리오 선택:")
-    print("  1. 기본 4거리 교차로 (2×2)")
-    print("  2. 3×3 격자 도로망")
-    print("  3. 5×5 격자 도로망")
-    choice = input("\n선택 (1-3, 기본값 1): ").strip() or "1"
-
-    if choice == "2":
-        network = setup_grid_network(3, 3, 250)
-    elif choice == "3":
-        network = setup_grid_network(5, 5, 200)
-    else:
-        network = setup_simple_4way_network()
-
-    print(f"\n✓ '{network.metadata['name']}' 로드됨  "
-          f"({len(network.intersections)}개 교차로, "
-          f"{len(network.roads)}개 도로)")
-
-    # 설정
-    try:
-        duration = float(input("시뮬레이션 시간 (초, 기본 300): ").strip() or "300")
-    except ValueError:
-        duration = 300.0
-    try:
-        vehicles = int(input("시간당 차량 수 (기본 100): ").strip() or "100")
-    except ValueError:
-        vehicles = 100
-
-    print("\n신호 제어 전략:")
-    print("  1. Fixed-Time 60초 사이클 (기본)")
-    print("  2. Fixed-Time 80초 사이클")
-    strat = input("\n선택 (1-2, 기본 1): ").strip() or "1"
-    plan = 'uniform_80' if strat == "2" else 'uniform_60'
-
-    # 시뮬레이터 생성
-    simulator = Simulator(network, seed=config.RANDOM_SEED)
-    create_fixed_time_controller(simulator, plan)
-
-    # 실시간 렌더러
-    renderer = create_renderer(simulator, enable_graphics=True)
-
-    print("\n▶ 시뮬레이션 시작 (SPACE=일시정지, ↑↓=속도, Q=종료)")
-    try:
-        renderer.run_interactive_simulation(duration, vehicles, 'uniform')
-    except KeyboardInterrupt:
-        print("\n중단됨")
-
-    # 결과 출력
-    stats = simulator.get_simulation_stats()
-    _print_stats(stats)
 
 
 # ------------------------------------------------------------------

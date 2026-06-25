@@ -248,8 +248,7 @@ class Simulator:
 
         # 2b. 버스 배차 tick
         if self.bus_dispatcher is not None:
-            dispatched = self.bus_dispatcher.tick(dt, self._spawn_bus)
-            # dispatched: 이번 스텝에 출발한 노선 ID 목록 (로깅용)
+            self.bus_dispatcher.tick(dt, self._spawn_bus)
 
         # 3. 차량 이동 업데이트
         vehicles_to_remove = []
@@ -337,22 +336,25 @@ class Simulator:
     # ------------------------------------------------------------------
 
     def _update_vehicle(self, vehicle: Vehicle, dt: float):
-        """
-        차량 한 스텝 업데이트
-
-        도로 기반 이동:
-          1. 앞 차량 탐색 (같은 차선, 같은 도로)
-          2. 신호 확인 → 정지선 가상 차량 삽입
-          3. IDM 속도 계산
-          4. road_progress 갱신 및 실제 좌표 동기화
-          5. 교차로 도달 시 다음 도로로 전환
-        """
+        """차량 한 스텝 업데이트 (도로 기반 이동)."""
         if vehicle.current_road is None:
             return
+        if self._check_stuck_timeout(vehicle):
+            return
+        self._update_render_visibility(vehicle)
+        if vehicle.vehicle_type == 'bus' and self._handle_bus_stop(vehicle, dt):
+            return
+        if self._handle_waiting_for_space(vehicle):
+            return
+        if self._handle_no_exit(vehicle):
+            return
+        self._apply_signal_and_idm(vehicle, dt)
+        if vehicle.current_road is not None:
+            self._update_position(vehicle, dt)
 
-        # ── 전역 교착 탈출 ───────────────────────────────────────────────
-        # 신호 2~3주기를 넘겨 연속 정지한 차량은 순환 교착으로 간주, 네트워크에서 제거.
-        # (버스 정류장 정차는 dwell이 짧아 대상 아님 / 정상 적색대기도 1주기 이내)
+    def _check_stuck_timeout(self, vehicle: Vehicle) -> bool:
+        """신호 2~3주기를 넘겨 연속 정지한 차량을 순환 교착으로 간주해 제거.
+        True 반환 시 차량이 완료 처리됨."""
         if vehicle.speed < 0.3:
             ss = vehicle._stopped_since
             if ss is None:
@@ -360,165 +362,152 @@ class Simulator:
             elif self.current_time - ss > self.STUCK_TIMEOUT:
                 vehicle.time_destination_reached = self.current_time
                 self._stuck_removed += 1
-                return
+                return True
         else:
             vehicle._stopped_since = None
+        return False
 
-        # 회전 은닉 상태 처리 (좌/우회전: 교차로 박스 통과까지 숨김 유지)
-        _hide_until = getattr(vehicle, '_hide_until_prog', 0.0)
-        if _hide_until > 0.0:
-            if vehicle.road_progress < _hide_until:
-                vehicle.render_hidden = True   # 박스 안 → 계속 숨김
+    def _update_render_visibility(self, vehicle: Vehicle):
+        """교차로 회전 은닉 상태 갱신 (박스 통과 전까지 숨김 유지)."""
+        hide_until = getattr(vehicle, '_hide_until_prog', 0.0)
+        if hide_until > 0.0:
+            if vehicle.road_progress < hide_until:
+                vehicle.render_hidden = True
             else:
                 vehicle._hide_until_prog = 0.0
-                vehicle.render_hidden = False  # 박스 통과 → 등장
+                vehicle.render_hidden = False
         elif getattr(vehicle, 'render_hidden', False):
-            vehicle.render_hidden = False      # 직진 등: 1스텝 은닉 해제
+            vehicle.render_hidden = False
 
-        # 버스 정류장 정차: dwell_remaining > 0 이면 정류장 만(bay)으로 빠져 정지
-        if vehicle.vehicle_type == 'bus':
-            if vehicle.dwell_remaining > 0:
-                vehicle.dwell_remaining = max(0.0, vehicle.dwell_remaining - dt)
+    def _handle_bus_stop(self, vehicle: Vehicle, dt: float) -> bool:
+        """버스 정류장 정차(dwell) 및 접근 처리. True 반환 시 이번 스텝 나머지 건너뜀."""
+        if vehicle.dwell_remaining > 0:
+            vehicle.dwell_remaining = max(0.0, vehicle.dwell_remaining - dt)
+            vehicle.speed = 0.0
+            vehicle._in_bus_bay = True
+            vehicle._stopped_since = None  # 정류장 정차는 교착 아님
+            if vehicle.dwell_remaining <= 0 and vehicle.current_stop is not None:
+                vehicle.current_stop.bus_departs()
+                vehicle.current_stop = None
+                vehicle._in_bus_bay = False
+                # 재통합: bay 중 추월한 차량과 겹침 방지 (M5 억제)
+                if vehicle.current_road and vehicle.current_lane:
+                    rl_m = max(vehicle.current_road.length, 1.0) / config.WORLD_SCALE
+                    bh = vehicle.length * 0.5 / rl_m
+                    for ov in vehicle.current_lane.vehicles:
+                        if (ov is vehicle
+                                or ov.current_road is not vehicle.current_road
+                                or getattr(ov, '_in_bus_bay', False)):
+                            continue
+                        oh = ov.length * 0.5 / rl_m
+                        half_sum = bh + oh
+                        if abs(ov.road_progress - vehicle.road_progress) < half_sum:
+                            vehicle.road_progress = min(
+                                vehicle.road_progress,
+                                ov.road_progress - half_sum
+                            )
+                            vehicle._correction_count = getattr(vehicle, '_correction_count', 0) + 1
+            return True
+        # 정류장 접근 체크
+        if vehicle.current_road is not None and vehicle.current_lane is not None:
+            stop = self._check_bus_stop_approach(vehicle)
+            if stop is not None and vehicle.current_stop is None:
+                dwell = stop.bus_arrives(vehicle)
+                vehicle.current_stop = stop
+                vehicle.dwell_remaining = dwell
                 vehicle.speed = 0.0
-                vehicle._in_bus_bay = True   # 본선 차로 비움 → 뒤 차량 추월 가능
-                vehicle._stopped_since = None  # 정류장 정차는 교착 아님 (탈출 타이머 제외)
-                if vehicle.dwell_remaining <= 0 and vehicle.current_stop is not None:
-                    vehicle.current_stop.bus_departs()
-                    vehicle.current_stop = None
-                    vehicle._in_bus_bay = False   # 본선 복귀
-                    # 재통합: bay 중 추월한 차량과 겹침 방지 (M5 억제)
-                    if vehicle.current_road and vehicle.current_lane:
-                        _rl_m = max(vehicle.current_road.length, 1.0) / config.WORLD_SCALE
-                        _bh = vehicle.length * 0.5 / _rl_m
-                        for _ov in vehicle.current_lane.vehicles:
-                            if (_ov is vehicle
-                                    or _ov.current_road is not vehicle.current_road
-                                    or getattr(_ov, '_in_bus_bay', False)):
-                                continue
-                            _oh = _ov.length * 0.5 / _rl_m
-                            _half_sum = _bh + _oh
-                            if abs(_ov.road_progress - vehicle.road_progress) < _half_sum:
-                                # 겹침 → 버스를 해당 차량 뒤 경계로 이동 (safe_distance 미포함)
-                                vehicle.road_progress = min(
-                                    vehicle.road_progress,
-                                    _ov.road_progress - _half_sum
-                                )
-                                vehicle._correction_count = getattr(vehicle, '_correction_count', 0) + 1
-                return
-            # 정류장 접근 체크
-            if (vehicle.current_road is not None
-                    and vehicle.current_lane is not None):
-                stop = self._check_bus_stop_approach(vehicle)
-                if stop is not None and vehicle.current_stop is None:
-                    dwell = stop.bus_arrives(vehicle)
-                    vehicle.current_stop = stop
-                    vehicle.dwell_remaining = dwell
-                    vehicle.speed = 0.0
-                    vehicle._in_bus_bay = True
-                    vehicle._stopped_since = None
-                    return
+                vehicle._in_bus_bay = True
+                vehicle._stopped_since = None
+                return True
+        return False
 
-        # 다음 도로 공간 대기: 진입 가능해질 때까지 정지 유지 (inside_box 가속 억제)
-        if getattr(vehicle, '_waiting_for_space', False):
-            # WFS 중 차선변경 애니메이션이 남아 있으면 즉시 완료 — 정지 상태에서
-            # lateral_progress가 갱신되지 않아 두 차선에 좀비로 잔류하는 현상 방지.
-            if vehicle.is_lane_changing:
-                vehicle.lane_index = vehicle.target_lane_index
-                vehicle.is_lane_changing = False
-                vehicle.lateral_progress = 0.0
-                vehicle.turn_signal = ''
-                prev_lane = getattr(vehicle, '_prev_lane', None)
-                if prev_lane is not None and prev_lane is not vehicle.current_lane:
-                    prev_lane.remove_vehicle(vehicle)
-                vehicle._prev_lane = None
-            # 8s 교착 탈출: 공간 유무와 무관하게 항상 먼저 실행
-            ws = getattr(vehicle, '_wait_since', None)
-            if ws is None:
-                vehicle._wait_since = self.current_time
-            elif self.current_time - ws > 8.0:
-                vehicle.time_destination_reached = self.current_time
-                return
-            if self._approach_has_exit_space(vehicle):
-                vehicle._waiting_for_space = False
-                # 공간 확보 즉시 교차로 진입 시도 (transient M2 제거)
-                # progress≥0.99면 이미 교차로 직전 — 다음 스텝 기다리지 않고 바로 전환
-                if vehicle.road_progress >= 0.99:
-                    self._advance_to_next_road(vehicle)
-                return
-            else:
-                vehicle.speed = 0.0
-                return   # 이 스텝에서 더 이상 처리하지 않음
+    def _handle_waiting_for_space(self, vehicle: Vehicle) -> bool:
+        """다음 도로 공간 대기 처리. True 반환 시 이번 스텝 나머지 건너뜀."""
+        if not getattr(vehicle, '_waiting_for_space', False):
+            return False
+        # WFS 중 차선변경 애니메이션이 남아 있으면 즉시 완료
+        # (정지 상태에서 lateral_progress가 갱신되지 않아 두 차선에 좀비 잔류 방지)
+        if vehicle.is_lane_changing:
+            vehicle.lane_index = vehicle.target_lane_index
+            vehicle.is_lane_changing = False
+            vehicle.lateral_progress = 0.0
+            vehicle.turn_signal = ''
+            prev_lane = getattr(vehicle, '_prev_lane', None)
+            if prev_lane is not None and prev_lane is not vehicle.current_lane:
+                prev_lane.remove_vehicle(vehicle)
+            vehicle._prev_lane = None
+        # 8s 교착 탈출: 공간 유무와 무관하게 항상 먼저 실행
+        ws = getattr(vehicle, '_wait_since', None)
+        if ws is None:
+            vehicle._wait_since = self.current_time
+        elif self.current_time - ws > 8.0:
+            vehicle.time_destination_reached = self.current_time
+            return True
+        if self._approach_has_exit_space(vehicle):
+            vehicle._waiting_for_space = False
+            if vehicle.road_progress >= 0.99:
+                self._advance_to_next_road(vehicle)
+            return True
+        vehicle.speed = 0.0
+        return True
 
-        # committed=None + progress≥0.999: 경계 교차로 도달 또는 경로 없음 → 즉시 완료
-        # — _pick_next_road_probabilistic이 None 반환하는 차량이 0.9999에 고착되는 현상 방지
+    def _handle_no_exit(self, vehicle: Vehicle) -> bool:
+        """경계 교차로 도달 또는 경로 없음 → 즉시 완료. True 반환 시 차량 제거."""
         if (getattr(vehicle, 'use_turn_probs', False)
                 and vehicle.road_progress >= 0.999
                 and not getattr(vehicle, '_waiting_for_space', False)):
-            _nxt = getattr(vehicle, '_committed_next_road', None)
-            if _nxt is None:
-                _nxt = self._get_committed_next_road(vehicle)
-            if _nxt is None:
+            nxt = getattr(vehicle, '_committed_next_road', None)
+            if nxt is None:
+                nxt = self._get_committed_next_road(vehicle)
+            if nxt is None:
                 if vehicle.current_lane:
                     vehicle.current_lane.remove_vehicle(vehicle)
                     vehicle.current_lane = None
                 vehicle.time_destination_reached = self.current_time
                 vehicle.current_road = None
-                return
+                return True
+        return False
 
+    def _apply_signal_and_idm(self, vehicle: Vehicle, dt: float):
+        """신호 확인 후 IDM 속도 계산 및 비상 겹침 교정."""
         road = vehicle.current_road
-        # 모든 물리 계산은 미터 단위로 통일 (wu / WORLD_SCALE = meters)
         road_length_m = max(road.length, 1.0) / config.WORLD_SCALE
 
-        # --- 앞 차량 탐색 (반환값도 meters) ---
         front_vehicle, front_distance = self._find_front_vehicle(vehicle)
-
-        # --- 신호 확인 ---
-        remaining_dist = (1.0 - vehicle.road_progress) * road_length_m  # meters
+        remaining_dist = (1.0 - vehicle.road_progress) * road_length_m
         target_int_id = road.to_intersection_id
         signal = self._get_approach_signal(vehicle, target_int_id)
 
-        # 교차로 박스 반경 (meters): 연결된 도로 중 최대 차선 수 × lane_width
-        # 단, 도로 길이의 50%를 초과하지 않음 — 짧은 도로에서도 게이트 구간 확보
-        n_lanes_here = len(road.lanes)
-        dest_max_lanes = n_lanes_here
-        for _r in self.network.roads.values():
-            if (_r.from_intersection_id == target_int_id
-                    or _r.to_intersection_id == target_int_id):
-                dest_max_lanes = max(dest_max_lanes, len(_r.lanes))
-        _raw_box = dest_max_lanes * config.LANE_WIDTH / config.WORLD_SCALE
-        box_edge = min(_raw_box, road_length_m * 0.5)  # 도로 길이 50% 상한
-
-        # 앞범퍼~박스 가장자리 거리 (meters): 양수=박스 밖, 음수=이미 진입
+        # 교차로 박스 반경: 연결 도로 최대 차선 수 × lane_width (도로 길이 50% 상한)
+        dest_max_lanes = len(road.lanes)
+        for r in self.network.roads.values():
+            if (r.from_intersection_id == target_int_id
+                    or r.to_intersection_id == target_int_id):
+                dest_max_lanes = max(dest_max_lanes, len(r.lanes))
+        raw_box = dest_max_lanes * config.LANE_WIDTH / config.WORLD_SCALE
+        box_edge = min(raw_box, road_length_m * 0.5)
         front_clearance = remaining_dist - box_edge - vehicle.length * 0.5
-
         inside_box = front_clearance <= 0.0
 
         if inside_box:
-            # ── 이미 교차로 박스 안 → 신호 무시, 속도 회복, 무조건 통과 ──────────
             vehicle.desired_speed = vehicle._base_desired_speed
             vehicle._gate_wait_since = None
 
         elif signal == SignalColor.YELLOW:
-            # ── 황색: 교차로 진입 전 정차 가능하면 반드시 정차 ─────────────────
-            # 규칙: 황색→적색 전에 교차로 앞 도로 위에서 완전 정차.
-            # 정지 불가(이미 너무 가까움) → 예외적으로 통과 허용.
+            # 황색: 정지 가능하면 반드시 정차 (v²/2b로 최소 정지 거리 계산)
             vehicle._gate_wait_since = None
-            # 현재 속도에서 최대 감속으로 멈추는 최소 거리 (v²/2b)
             needed_m = vehicle.speed * vehicle.speed / (
                 2.0 * max(vehicle.comfortable_decel, 0.1))
             if needed_m <= front_clearance:
-                # 정지 가능 → 정지선 삽입, 목표속도 0 (완전 정지 의도)
                 stop_dist = front_clearance + vehicle.safe_distance
                 if front_vehicle is None or front_distance > stop_dist:
                     front_vehicle = _StopLine()
                     front_distance = stop_dist
                 vehicle.desired_speed = 0.0
             else:
-                # 이미 정지 불가 → 교차로 통과 (inside_box에서 신호 무시됨)
                 vehicle.desired_speed = vehicle._base_desired_speed
 
         elif signal == SignalColor.RED:
-            # ── 적색 → 정지선 삽입, 목표속도 base 유지 (IDM이 감속 처리) ─────────
             vehicle._gate_wait_since = None
             stop_dist = front_clearance + vehicle.safe_distance
             if front_vehicle is None or front_distance > stop_dist:
@@ -527,17 +516,16 @@ class Simulator:
             vehicle.desired_speed = vehicle._base_desired_speed
 
         else:
-            # ── 녹색, 박스 밖 → 다음 도로 만차 체크(교차로 봉쇄 방지) ──────────
+            # 녹색, 박스 밖 → 다음 도로 만차 체크 (교차로 봉쇄 방지)
             vehicle.desired_speed = vehicle._base_desired_speed
             if not self._approach_has_exit_space(vehicle):
-                # 교차로 진입 게이트 대기 타임아웃:
-                # 다음 도로가 10s 이상 꽉 찬 경우 WFS=True로 전환해 8s 후 제거
+                # 10s 이상 꽉 찬 경우 WFS=True로 전환 → 8s 후 제거
                 gws = getattr(vehicle, '_gate_wait_since', None)
                 if gws is None:
                     vehicle._gate_wait_since = self.current_time
                 elif self.current_time - gws > 10.0:
                     vehicle._waiting_for_space = True
-                    vehicle._wait_since = self.current_time  # WFS 전환 시점부터 8s
+                    vehicle._wait_since = self.current_time
                     vehicle._gate_wait_since = None
                     vehicle.speed = 0.0
                     return
@@ -548,38 +536,37 @@ class Simulator:
             else:
                 vehicle._gate_wait_since = None
 
-        # --- IDM 속도 갱신 (모두 SI 단위: m, m/s, m/s²) ---
         vehicle.update(dt, front_vehicle, front_distance)
 
-        # 비상 안전: 겹침 감지 시 위치 교정(push-back) + 즉시 정지
+        # 비상 겹침 교정: push-back + 즉시 정지
         if (front_vehicle is not None
                 and hasattr(front_vehicle, 'road_progress')
                 and front_vehicle.current_road is vehicle.current_road):
-            _em_gap = ((front_vehicle.road_progress - vehicle.road_progress)
-                       * road_length_m
-                       - front_vehicle.length * 0.5 - vehicle.length * 0.5)
-            if _em_gap < 0:
-                # 즉시 정지
+            em_gap = ((front_vehicle.road_progress - vehicle.road_progress)
+                      * road_length_m
+                      - front_vehicle.length * 0.5 - vehicle.length * 0.5)
+            if em_gap < 0:
                 vehicle.speed = 0.0
-                # 위치 교정: 앞차 뒤 차체 반길이 경계로만 이동 (safe_distance 미포함)
-                # — IDM이 다음 스텝에서 safe_distance를 자연스럽게 유지함
-                _corrected = (front_vehicle.road_progress
-                              - (front_vehicle.length * 0.5
-                                 + vehicle.length * 0.5)
-                              / road_length_m)
-                _min_prog = vehicle.length * 0.5 / road_length_m
-                vehicle.road_progress = max(_corrected, _min_prog)
+                corrected = (front_vehicle.road_progress
+                             - (front_vehicle.length * 0.5
+                                + vehicle.length * 0.5)
+                             / road_length_m)
+                min_prog = vehicle.length * 0.5 / road_length_m
+                vehicle.road_progress = max(corrected, min_prog)
                 vehicle._correction_count = getattr(vehicle, '_correction_count', 0) + 1
-            elif _em_gap < vehicle.length * 0.3:
-                # 충돌 임박 경보: 추가 감속 (IDM 위에 extra 3×comfortable_decel)
+            elif em_gap < vehicle.length * 0.3:
+                # 충돌 임박: 추가 감속 (IDM 위에 extra 3×comfortable_decel)
                 vehicle.speed = max(0.0,
                     vehicle.speed - vehicle.comfortable_decel * 3.0 * dt)
 
-        # --- 도로 진행도 갱신 (speed[m/s] / road_length_m[m] = 무차원/s) ---
+    def _update_position(self, vehicle: Vehicle, dt: float):
+        """road_progress 갱신, 좌표·헤딩 동기화, 교차로 도달 시 도로 전환."""
+        road = vehicle.current_road
+        road_length_m = max(road.length, 1.0) / config.WORLD_SCALE
+
         vehicle.road_progress += vehicle.speed * dt / road_length_m
         self._update_lane_change(vehicle, dt)
 
-        # 실제 좌표 동기화 (도로 위 선형 보간)
         from_int = self.network.intersections.get(road.from_intersection_id)
         to_int   = self.network.intersections.get(road.to_intersection_id)
         if from_int is None or to_int is None:
@@ -591,17 +578,12 @@ class Simulator:
         vehicle.x = from_int.x + (to_int.x - from_int.x) * t
         vehicle.y = from_int.y + (to_int.y - from_int.y) * t
 
-        # --- 진행 방향 부드럽게 보간 (교차로 회전 시 깜빡임 방지) ---
-        # from_int, to_int은 위에서 이미 계산 (None 이면 이미 return됨)
+        # 진행 방향 부드럽게 보간 (~90°/1.2s, 교차로 반경 12m 통과 시간에 맞춤)
         target_h = math.atan2(to_int.y - from_int.y, to_int.x - from_int.x)
         diff_h = (target_h - vehicle.heading_rad + math.pi) % (2 * math.pi) - math.pi
-        # 회전 속도: ~90°/1.2s (교차로 반경 12m 통과 시간에 맞춤)
         max_dh = math.pi * 0.75 * dt
         vehicle.heading_rad += max(-max_dh, min(max_dh, diff_h))
 
-        # --- 교차로 도달 처리 ---
-        # 박스 진입 전 '다음 도로 만차' 체크(위 else 블록)가 정상 작동하면
-        # 여기까지 왔다면 진입 가능 상태 → 항상 전환
         if vehicle.road_progress >= 1.0:
             self._advance_to_next_road(vehicle)
 
@@ -837,29 +819,20 @@ class Simulator:
         return options[-1]
 
     def _advance_to_next_road(self, vehicle: Vehicle):
-        """
-        교차로 도달 후 다음 도로로 이동 또는 목적지 도달 처리.
-
-        use_turn_probs=True 차량은 확률적 회전으로 다음 도로를 선택하고
-        Dijkstra 경로를 재계산한다. False면 기존 경로를 엄격히 따른다.
-
-        진입 전 공간 검사: 새 도로에 차체 겹침 없이 진입할 위치가 없으면
-        현재 도로 끝(0.9999)에서 대기 후 다음 스텝 재시도.
-        """
+        """교차로 도달 후 다음 도로로 이동 또는 목적지 도달 처리."""
         if not vehicle.path or vehicle.path_index >= len(vehicle.path):
             vehicle.time_destination_reached = self.current_time
             return
 
         arrived_at = vehicle.path[vehicle.path_index]
-        prev_road = vehicle.current_road  # 이전 도로 저장 (헤딩·overshoot용)
+        prev_road = vehicle.current_road
 
         # 최근 방문 교차로 누적 (A→B→…→A 단거리 순환 방지용; maxlen=8)
-        _recent = getattr(vehicle, '_recent_nodes', [])
-        if not _recent or _recent[-1] != arrived_at:
-            _recent = (_recent + [arrived_at])[-8:]
-            vehicle._recent_nodes = _recent
+        recent = getattr(vehicle, '_recent_nodes', [])
+        if not recent or recent[-1] != arrived_at:
+            vehicle._recent_nodes = (recent + [arrived_at])[-8:]
 
-        # ── ① 목적지 도달 확인 ────────────────────────────────────────────
+        # ① 목적지 도달 확인
         if arrived_at == vehicle.destination:
             if vehicle.current_lane:
                 vehicle.current_lane.remove_vehicle(vehicle)
@@ -868,180 +841,160 @@ class Simulator:
             vehicle.current_road = None
             return
 
-        # ── ② 다음 도로 선택 (아직 이전 차선에서 제거하지 않음) ──────────
-        _orig_path = vehicle.path[:]
-        _orig_path_index = vehicle.path_index
+        # ② 다음 도로 선택
+        orig_path = vehicle.path[:]
+        orig_path_index = vehicle.path_index
+        next_road = self._select_next_road(vehicle, arrived_at, prev_road)
+        if next_road is None:
+            if vehicle.current_lane:
+                vehicle.current_lane.remove_vehicle(vehicle)
+                vehicle.current_lane = None
+            vehicle.time_destination_reached = self.current_time
+            vehicle.current_road = None
+            return
 
+        # ③④⑤⑥ 진입 가능 여부 검사 + 차선 배정 + 확정
+        self._enter_road(vehicle, next_road, prev_road, orig_path, orig_path_index)
+
+    def _select_next_road(self, vehicle: Vehicle, arrived_at: str,
+                          prev_road) -> Optional[Road]:
+        """② 다음 도로 선택 (확률 경로 or Dijkstra). None 반환 시 차량 종료."""
         if getattr(vehicle, 'use_turn_probs', False):
-            # 접근 구간에서 확정해 둔 도로 우선 사용 (게이트와 일치)
             next_road = getattr(vehicle, '_committed_next_road', None)
             # 캐시된 도로가 최근 방문 노드로 이어지면 무효화 (순환 방지)
             if next_road is not None:
-                _committed_to = next_road.to_intersection_id
-                if _committed_to in set(getattr(vehicle, '_recent_nodes', [])):
+                if next_road.to_intersection_id in set(getattr(vehicle, '_recent_nodes', [])):
                     next_road = None
                     vehicle._committed_next_road = None
             if (next_road is None
                     or next_road.from_intersection_id != arrived_at
                     or not next_road.lanes):
-                next_road = self._pick_next_road_probabilistic(
-                    arrived_at, prev_road, vehicle)
+                next_road = self._pick_next_road_probabilistic(arrived_at, prev_road, vehicle)
             if next_road is None or not next_road.lanes:
-                if vehicle.current_lane:
-                    vehicle.current_lane.remove_vehicle(vehicle)
-                    vehicle.current_lane = None
-                vehicle.time_destination_reached = self.current_time
-                vehicle.current_road = None
-                return
+                return None
             next_int_id = next_road.to_intersection_id
-            new_tail = find_shortest_path(
-                self.network, next_int_id, vehicle.destination)
+            new_tail = find_shortest_path(self.network, next_int_id, vehicle.destination)
             if new_tail and len(new_tail) >= 1:
-                vehicle.path = (vehicle.path[:vehicle.path_index + 1]
-                                + new_tail[1:])
+                vehicle.path = vehicle.path[:vehicle.path_index + 1] + new_tail[1:]
             else:
                 vehicle.path = vehicle.path[:vehicle.path_index + 1] + [next_int_id]
             vehicle.path_index += 1
         else:
             vehicle.path_index += 1
             if vehicle.path_index >= len(vehicle.path):
-                if vehicle.current_lane:
-                    vehicle.current_lane.remove_vehicle(vehicle)
-                    vehicle.current_lane = None
-                vehicle.time_destination_reached = self.current_time
-                vehicle.current_road = None
-                return
+                return None
             next_int_id = vehicle.path[vehicle.path_index]
             next_road = self.network.get_road(arrived_at, next_int_id)
             if next_road is None or not next_road.lanes:
-                if vehicle.current_lane:
-                    vehicle.current_lane.remove_vehicle(vehicle)
-                    vehicle.current_lane = None
-                vehicle.time_destination_reached = self.current_time
-                vehicle.current_road = None
-                return
+                return None
+        return next_road
 
-        # ── ③ 회전 유형 결정 + 차선 배정 ─────────────────────────────────
-        _turn_type = self._get_turn_type(
+    def _enter_road(self, vehicle: Vehicle, next_road: Road, prev_road,
+                    orig_path: list, orig_path_index: int):
+        """③④⑤⑥ 회전 유형 결정, 차선 배정, 공간 검사, 진입 확정."""
+        turn_type = self._get_turn_type(
             getattr(prev_road, 'direction', 'N') if prev_road else 'N',
             getattr(next_road, 'direction', 'N')
         )
-
-        # 이 차량이 진입 가능한 차선 타입 목록
-        _allowed_lt = config.VEHICLE_TYPES.get(
+        allowed_lt = config.VEHICLE_TYPES.get(
             vehicle.vehicle_type, {}).get('allowed_lane_types', ['general', 'mixed'])
 
-        def _pick_lane(lanes, preferred_idx=None):
-            """차선 타입 제한을 지키며 적절한 차선 선택."""
-            _bus_ok = 'bus' in _allowed_lt  # 이 차량은 버스 전용차선 진입 가능?
-
+        def pick_lane(lanes, preferred_idx=None):
+            bus_ok = 'bus' in allowed_lt
             if preferred_idx is not None:
                 pl = lanes[preferred_idx]
-                if pl.lane_type in _allowed_lt:
+                if pl.lane_type in allowed_lt:
                     return pl
-            # 1순위: 허용 타입 중 여유 있는 차선
             for lane in lanes:
-                if lane.lane_type in _allowed_lt and len(lane.vehicles) < lane.capacity:
+                if lane.lane_type in allowed_lt and len(lane.vehicles) < lane.capacity:
                     return lane
-            # 2순위: 폴백 — 일반차/트럭은 버스 전용차선(bus) 절대 불가
             for lane in lanes:
-                if lane.lane_type == 'bus' and not _bus_ok:
+                if lane.lane_type == 'bus' and not bus_ok:
                     continue
                 if len(lane.vehicles) < lane.capacity:
                     return lane
-            # 3순위: 만차여도 버스 전용차선 제외한 첫 차선
             for lane in lanes:
-                if lane.lane_type != 'bus' or _bus_ok:
+                if lane.lane_type != 'bus' or bus_ok:
                     return lane
             return lanes[0]
 
-        if _turn_type == 'right':
-            target_lane = _pick_lane(next_road.lanes, preferred_idx=-1 % len(next_road.lanes))
-        elif _turn_type == 'left':
-            target_lane = _pick_lane(next_road.lanes, preferred_idx=0)
+        if turn_type == 'right':
+            target_lane = pick_lane(next_road.lanes, preferred_idx=-1 % len(next_road.lanes))
+        elif turn_type == 'left':
+            target_lane = pick_lane(next_road.lanes, preferred_idx=0)
         else:
-            # 직진: 현재 차선 인덱스를 유지 (없으면 중간 차선)
-            _same_idx = min(vehicle.lane_index, len(next_road.lanes) - 1)
-            target_lane = _pick_lane(next_road.lanes, preferred_idx=_same_idx)
+            same_idx = min(vehicle.lane_index, len(next_road.lanes) - 1)
+            target_lane = pick_lane(next_road.lanes, preferred_idx=same_idx)
 
-        # ── ④ overshoot 기반 진입 위치 계산 ──────────────────────────────
-        _prev_road_len_m = (prev_road.length / config.WORLD_SCALE
-                            if prev_road is not None else 33.0)
-        _road_len_m = next_road.length / config.WORLD_SCALE
-        _overshoot_m = max(0.0, vehicle.road_progress - 1.0) * _prev_road_len_m
-        _min_entry_m = vehicle.length * 0.5
-        _min_start_prog = _min_entry_m / max(_road_len_m, 1.0)
-        _new_start_prog = max(_min_entry_m, _overshoot_m) / max(_road_len_m, 1.0)
-        # 상한: 대형차(버스·트럭)가 짧은 도로에서 차체 길이 이상 들어가지 않도록
-        # min_start_prog 보다 작으면 안 됨 (버스 12m on 30m road → 최소 20%)
-        _new_start_prog = min(_new_start_prog, max(0.10, _min_start_prog))
+        # ④ overshoot 기반 진입 위치 계산
+        prev_road_len_m = prev_road.length / config.WORLD_SCALE if prev_road is not None else 33.0
+        road_len_m = next_road.length / config.WORLD_SCALE
+        overshoot_m = max(0.0, vehicle.road_progress - 1.0) * prev_road_len_m
+        min_entry_m = vehicle.length * 0.5
+        min_start_prog = min_entry_m / max(road_len_m, 1.0)
+        new_start_prog = max(min_entry_m, overshoot_m) / max(road_len_m, 1.0)
+        # 상한: 버스·트럭이 짧은 도로에서 차체 길이 이상 들어가지 않도록
+        new_start_prog = min(new_start_prog, max(0.10, min_start_prog))
 
-        # ── ⑤ 진입 가능 여부 검사 (이전 차선에 있는 상태에서) ─────────────
-        _new_speed = vehicle.speed
-        _can_enter = True
-
-        _existing = sorted(
+        # ⑤ 진입 가능 여부 검사
+        new_speed = vehicle.speed
+        can_enter = True
+        existing = sorted(
             [(v.road_progress, v) for v in target_lane.vehicles
              if v is not vehicle and v.current_road is next_road],
             key=lambda x: x[0]
         )
-
-        for _fp, _fv in _existing:
-            _half_sum = _fv.length * 0.5 + vehicle.length * 0.5
-            _dist_m = (_fp - _new_start_prog) * _road_len_m
-            if _dist_m < -(_half_sum + vehicle.safe_distance):
+        for fp, fv in existing:
+            half_sum = fv.length * 0.5 + vehicle.length * 0.5
+            dist_m = (fp - new_start_prog) * road_len_m
+            if dist_m < -(half_sum + vehicle.safe_distance):
                 continue
-            _gap = _dist_m - _half_sum
-
-            if _dist_m >= 0:
-                # ── 앞에 있는 차량 ──
-                if _gap >= vehicle.safe_distance:
+            gap = dist_m - half_sum
+            if dist_m >= 0:
+                if gap >= vehicle.safe_distance:
                     continue
-                if _gap < 0:
+                if gap < 0:
                     # 겹침: 뒤로 후퇴 가능한지 확인
-                    _safe_pos = _fp - (_half_sum + vehicle.safe_distance) / _road_len_m
-                    if _safe_pos >= _min_start_prog:
-                        _new_start_prog = _safe_pos
-                        _new_speed = min(_new_speed, max(_fv.speed, 0.0))
+                    safe_pos = fp - (half_sum + vehicle.safe_distance) / road_len_m
+                    if safe_pos >= min_start_prog:
+                        new_start_prog = safe_pos
+                        new_speed = min(new_speed, max(fv.speed, 0.0))
                     else:
-                        _can_enter = False
+                        can_enter = False
                         break
                 else:
-                    # 안전거리 미달: 속도 제한 (gap ≥ 0 이므로 겹침 아님)
-                    _max_v = math.sqrt(max(0.0, 2.0 * vehicle.comfortable_decel
-                                           * (_gap - vehicle.safe_distance)))
-                    _new_speed = min(_new_speed, _max_v)
+                    # 안전거리 미달: 속도 제한
+                    max_v = math.sqrt(max(0.0, 2.0 * vehicle.comfortable_decel
+                                          * (gap - vehicle.safe_distance)))
+                    new_speed = min(new_speed, max_v)
             else:
-                # ── 뒤에 있는 차량과 겹침 → 앞으로 이동 ──
-                if _gap >= 0:
+                if gap >= 0:
                     continue
-                _safe_pos_fwd = _fp + (_half_sum + vehicle.safe_distance) / _road_len_m
-                if _safe_pos_fwd <= 0.10:
-                    _new_start_prog = max(_new_start_prog, _safe_pos_fwd)
+                # 뒤에 있는 차량과 겹침 → 앞으로 이동
+                safe_pos_fwd = fp + (half_sum + vehicle.safe_distance) / road_len_m
+                if safe_pos_fwd <= 0.10:
+                    new_start_prog = max(new_start_prog, safe_pos_fwd)
                 else:
-                    _can_enter = False
+                    can_enter = False
                     break
 
-        if not _can_enter:
+        if not can_enter:
             # 경로 상태 복원 후 현재 도로 끝에서 대기
-            vehicle.path = _orig_path
-            vehicle.path_index = _orig_path_index
+            vehicle.path = orig_path
+            vehicle.path_index = orig_path_index
             vehicle.road_progress = min(vehicle.road_progress, 0.9999)
             vehicle.speed = 0.0
-            vehicle._waiting_for_space = True   # ← inside_box 가속 억제
-            # 최초 진입 대기 시각 기록 — 속도 진동이 있어도 리셋하지 않음
+            vehicle._waiting_for_space = True
             if getattr(vehicle, '_wait_since', None) is None:
                 vehicle._wait_since = self.current_time
             return
 
-        # ── ⑥ 진입 확정: 이전 차선 제거 → 새 차선 등록 ───────────────────
-        # 같은 도로 반복 방문 감지: 3회 이상 → 순환 루프 → 차량 종료
-        # (use_turn_probs=True/False 모두 적용, 긴 순환경로도 포착)
-        _rv = getattr(vehicle, '_road_visit_counts', {})
-        _rv_count = _rv.get(next_road.road_id, 0) + 1
-        _rv[next_road.road_id] = _rv_count
-        vehicle._road_visit_counts = _rv  # type: ignore[attr-defined]
-        if _rv_count > 1:
+        # ⑥ 진입 확정: 같은 도로 반복 방문 → 순환 루프 → 차량 종료
+        rv = getattr(vehicle, '_road_visit_counts', {})
+        rv_count = rv.get(next_road.road_id, 0) + 1
+        rv[next_road.road_id] = rv_count
+        vehicle._road_visit_counts = rv  # type: ignore[attr-defined]
+        if rv_count > 1:
             if vehicle.current_lane:
                 vehicle.current_lane.remove_vehicle(vehicle)
                 vehicle.current_lane = None
@@ -1052,49 +1005,45 @@ class Simulator:
         if vehicle.current_lane:
             vehicle.current_lane.remove_vehicle(vehicle)
             vehicle.current_lane = None
-
         target_lane.add_vehicle(vehicle)
         vehicle.current_road = next_road
         vehicle.current_lane = target_lane
-        vehicle.road_progress = _new_start_prog
-        vehicle.speed = _new_speed
-        vehicle._waiting_for_space = False  # 진입 완료 → 대기 해제
-        vehicle._wait_since = None          # 다음 교차로에서 새 타이머 사용
-        vehicle._committed_next_road = None  # 확정 도로 캐시 초기화 (다음 교차로에서 재확정)
+        vehicle.road_progress = new_start_prog
+        vehicle.speed = new_speed
+        vehicle._waiting_for_space = False
+        vehicle._wait_since = None
+        vehicle._committed_next_road = None
         vehicle.lane_index = next_road.lanes.index(target_lane)
-
-        # 새 도로 진입 시 다음 교차로 회전 의도 배정 (20/20/60 비율 유지)
         vehicle.next_turn = self._assign_next_turn(vehicle, next_road)
 
-        # 교차로 통과 시 은닉: 직진=1스텝, 좌/우회전=박스 통과까지
+        # 교차로 통과 은닉: 직진=1스텝, 좌/우회전=박스 통과까지
         vehicle.render_hidden = True
-        if _turn_type in ('left', 'right'):
-            _max_ln_new = max(
+        if turn_type in ('left', 'right'):
+            max_ln_new = max(
                 (len(r.lanes) for r in self.network.roads.values()
                  if r.from_intersection_id == next_road.from_intersection_id
                  or r.to_intersection_id == next_road.from_intersection_id),
                 default=2,
             )
-            _raw_box_new = _max_ln_new * config.LANE_WIDTH / config.WORLD_SCALE
-            _box_edge_new_m = min(_raw_box_new, _road_len_m * 0.45)
-            vehicle._hide_until_prog = _box_edge_new_m / max(_road_len_m, 1.0)
+            raw_box_new = max_ln_new * config.LANE_WIDTH / config.WORLD_SCALE
+            box_edge_new_m = min(raw_box_new, road_len_m * 0.45)
+            vehicle._hide_until_prog = box_edge_new_m / max(road_len_m, 1.0)
         else:
             vehicle._hide_until_prog = 0.0
 
-        # 헤딩 초기화: 새 도로 방향으로 스냅 (우회전이면 즉시 새 방향)
-        _target_fi = self.network.intersections.get(next_road.from_intersection_id)
-        _target_ti = self.network.intersections.get(next_road.to_intersection_id)
-        if _target_fi and _target_ti:
+        # 헤딩 초기화: 새 도로 방향으로 스냅
+        target_fi = self.network.intersections.get(next_road.from_intersection_id)
+        target_ti = self.network.intersections.get(next_road.to_intersection_id)
+        if target_fi and target_ti:
             vehicle.heading_rad = math.atan2(
-                _target_ti.y - _target_fi.y,
-                _target_ti.x - _target_fi.x
+                target_ti.y - target_fi.y,
+                target_ti.x - target_fi.x
             )
         elif prev_road is not None:
-            _pfi = self.network.intersections.get(prev_road.from_intersection_id)
-            _pti = self.network.intersections.get(prev_road.to_intersection_id)
-            if _pfi and _pti:
-                vehicle.heading_rad = math.atan2(_pti.y - _pfi.y,
-                                                 _pti.x - _pfi.x)
+            pfi = self.network.intersections.get(prev_road.from_intersection_id)
+            pti = self.network.intersections.get(prev_road.to_intersection_id)
+            if pfi and pti:
+                vehicle.heading_rad = math.atan2(pti.y - pfi.y, pti.x - pfi.x)
         vehicle.target_lane_index = vehicle.lane_index
         vehicle.is_lane_changing = False
         vehicle.lateral_progress = 0.0

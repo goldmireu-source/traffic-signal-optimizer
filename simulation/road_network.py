@@ -115,9 +115,9 @@ class Intersection:
         """나가는 도로 추가"""
         self.outgoing_roads[direction] = road
     
-    def get_all_directions(self):
-        """모든 방향 반환"""
-        return list(set(list(self.incoming_roads.keys()) + list(self.outgoing_roads.keys())))
+    def get_all_directions(self) -> List[str]:
+        """진입·진출 방향을 합산한 고유 방향 목록 반환."""
+        return list(set(self.incoming_roads.keys()) | set(self.outgoing_roads.keys()))
 
 
 class RoadNetwork:
@@ -318,8 +318,11 @@ class RoadNetwork:
     def get_network_stats(self) -> Dict:
         """네트워크 통계 반환"""
         total_vehicles = sum(road.get_total_vehicles() for road in self.roads.values())
-        avg_occupancy = sum(road.get_average_occupancy() for road in self.roads.values()) / len(self.roads) if self.roads else 0
-        
+        avg_occupancy = (
+            sum(road.get_average_occupancy() for road in self.roads.values())
+            / len(self.roads)
+            if self.roads else 0
+        )
         return {
             'num_intersections': len(self.intersections),
             'num_roads': len(self.roads),

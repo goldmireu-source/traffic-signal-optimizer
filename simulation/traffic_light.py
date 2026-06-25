@@ -199,10 +199,13 @@ class TrafficLight:
         return max(0, remaining)
     
     def get_cycle_length(self) -> float:
-        """사이클 길이 (초)"""
+        """사이클 길이 (초) = 총 녹색 시간 + 황색 × 페이즈 수 + 전적색 × 페이즈 수"""
         if not self.phases:
             return 0.0
-        return sum(p.duration for p in self.phases) + config.YELLOW_TIME * len(self.phases) + config.ALL_RED_TIME * len(self.phases)
+        n = len(self.phases)
+        return (sum(p.duration for p in self.phases)
+                + config.YELLOW_TIME * n
+                + config.ALL_RED_TIME * n)
     
     def get_time_in_phase(self) -> float:
         """현재 페이즈 진행 시간"""

@@ -8,6 +8,19 @@ from typing import List, Dict, Optional
 import config
 
 
+def _mean(values: List[float]) -> float:
+    """산술 평균. 빈 리스트이면 0.0 반환."""
+    return sum(values) / len(values) if values else 0.0
+
+
+def _std(values: List[float]) -> float:
+    """모 표준편차. 원소 1개 이하이면 0.0 반환."""
+    if len(values) < 2:
+        return 0.0
+    m = _mean(values)
+    return math.sqrt(sum((x - m) ** 2 for x in values) / len(values))
+
+
 class MetricsCollector:
     """
     시뮬레이션 KPI 수집기
@@ -171,28 +184,19 @@ class MetricsCollector:
         queues = [r['avg_queue_per_intersection']
                   for r in self.step_records] or [0.0]
 
-        def mean(lst):
-            return sum(lst) / len(lst) if lst else 0.0
-
-        def std(lst):
-            if len(lst) < 2:
-                return 0.0
-            m = mean(lst)
-            return math.sqrt(sum((x - m) ** 2 for x in lst) / len(lst))
-
         return {
             'strategy': self.strategy_name,
-            'avg_delay': mean(delays),
-            'std_delay': std(delays),
+            'avg_delay': _mean(delays),
+            'std_delay': _std(delays),
             'max_delay': max(delays),
-            'avg_wait_time': mean(waits),
+            'avg_wait_time': _mean(waits),
             'total_completed': len(self.vehicle_records),
             'total_active': (self.step_records[-1]['active_vehicles']
                              if self.step_records else 0),
-            'avg_throughput_per_min': mean(throughputs),
+            'avg_throughput_per_min': _mean(throughputs),
             'max_throughput_per_min': max(throughputs),
-            'avg_occupancy': mean(occupancies),
-            'avg_queue_per_intersection': mean(queues),
+            'avg_occupancy': _mean(occupancies),
+            'avg_queue_per_intersection': _mean(queues),
         }
 
     # ------------------------------------------------------------------

@@ -116,14 +116,6 @@ COLOR_RED = (255, 0, 0)
 COLOR_YELLOW = (255, 255, 0)
 COLOR_GREEN = (0, 255, 0)
 
-# 차량 속도별 색상 (Heatmap)
-def get_vehicle_color_by_speed(speed, max_speed):
-    """속도에 따라 색상 반환 (녹색=빠름, 빨강=정체)"""
-    ratio = min(speed / max_speed, 1.0)
-    r = int(255 * (1 - ratio))
-    g = int(255 * ratio)
-    return (r, g, 0)
-
 # ========== 분석 메트릭 설정 ==========
 METRICS_SAMPLE_INTERVAL = 10  # 10스텝마다 메트릭 기록
 

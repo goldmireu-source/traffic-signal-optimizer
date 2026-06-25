@@ -1,7 +1,41 @@
 # 🚦 AI 기반 교통신호 최적화 시뮬레이터
 
+> **⚠️ 현재 이 프로젝트는 프로토타입(Prototype) 단계입니다.**  
+> 핵심 알고리즘과 시뮬레이션 엔진은 구현되어 있으나, 일부 기능은 개발·테스트 중이며  
+> 실제 배포 또는 상용 환경에서의 사용을 목적으로 하지 않습니다.
+
+![Status](https://img.shields.io/badge/Status-Prototype-orange)
+![Stage](https://img.shields.io/badge/Stage-Under%20Development-yellow)
+![Python](https://img.shields.io/badge/Python-3.10%2B-blue)
+![License](https://img.shields.io/badge/License-MIT-green)
+
 Python으로 구현한 실시간 교통 시뮬레이션 및 신호 최적화 분석 시스템입니다.  
 강남역 실제 도로망을 기반으로 고정 신호 / 감응식 / 유전 알고리즘 / 강화학습 4가지 전략을 비교하고, 멀티에이전트 AI가 교차로를 자율 제어합니다.
+
+---
+
+## 🚧 개발 현황 (Development Status)
+
+이 저장소는 **연구·학습 목적의 프로토타입**으로, 현재 활발하게 개발 중입니다.
+
+| 구성 요소 | 상태 | 비고 |
+| --------- | :--: | ---- |
+| IDM 차량 모델 | ✅ 완료 | 기본 동작 검증 완료 |
+| Fixed-Time 신호 전략 | ✅ 완료 | plan_name 버그 수정 포함 |
+| Actuated 감응식 신호 | ✅ 완료 | |
+| Genetic Algorithm | 🔄 테스트 중 | 소규모 네트워크 한정 |
+| 강화학습 (DQN) | 🔄 테스트 중 | 하이퍼파라미터 미조정 |
+| 멀티에이전트 오케스트레이션 | 🔄 테스트 중 | 대규모 네트워크 불안정 가능성 |
+| OSM 실제 도로망 임포트 | 🔄 테스트 중 | osmnx 버전 의존성 확인 중 |
+| 버스 시스템 | 🔄 테스트 중 | 정류장 정차 로직 검증 중 |
+| 분석 차트 / CSV 출력 | ✅ 완료 | |
+| 인터랙티브 GUI | 🔄 개발 중 | 일부 UI 미완성 |
+
+### 알려진 제한 사항
+
+- 대규모 네트워크(교차로 20개 이상)에서 성능 저하 발생 가능
+- RL 에이전트는 충분한 훈련 없이 실행 시 Fixed-Time 대비 성능이 낮을 수 있음
+- 실제 교통 데이터(SCATS, SCOOT 등)와의 연동은 미구현 상태
 
 ---
 
